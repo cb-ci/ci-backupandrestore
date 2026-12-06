@@ -38,6 +38,7 @@ Further CloudBees documentation:
 | --- | --- |
 | [cluster-op.backup-controllers.yaml](cluster-op.backup-controllers.yaml) | CasC definition of the Operations Center cluster backup job (`cluster-op-backup-controllers`) that creates the archives. Its name is part of every archive file name. |
 | [listControllersWithBackups.sh](listControllersWithBackups.sh) | Combines the controller list from CJOC and the S3 backup list and maps each backup to its controller (`controllers-backups.json`). |
+| [storage.sh](storage.sh) | Storage helpers sourced by the scripts: lists and checks the backup archives in Amazon S3 (default) or Azure Blob Storage, selected with `STORAGE_PROVIDER` in `.env`. See [Azure Blob Storage](#azure-blob-storage-alternative-to-s3). |
 | [restoreControllerfromS3.sh](restoreControllerfromS3.sh) | The main script to restore one controller's `jenkins_home` from an S3 backup. |
 | [restoreManyControllersFromS3.sh](restoreManyControllersFromS3.sh) | Reads `controllers-backups.json` and restores many controllers in parallel by calling `restoreControllerfromS3.sh` for each. |
 | [.env.template](.env.template) | Template with comments for the `.env` file that the scripts source. Copy it to `.env` and fill in your values. `.env` is git-ignored. |
@@ -76,6 +77,7 @@ Further CloudBees documentation:
 ## Requirements
 
 * **AWS access:** an S3 bucket and the required IAM permissions/access keys. Alternatively, the scripts can use pod identity if the controller is running on EKS (or a cluster that supports pod identity).
+  **Or Azure access:** a storage account and container with the backups and a SAS token (read + list), see [Azure Blob Storage](#azure-blob-storage-alternative-to-s3).
 * **Kubernetes access:** `kubectl` access to the cluster hosting the CloudBees CI controllers.
 * **Controller states:**
   * Source controller (backup): must be running and connected to Operations Center.
@@ -138,6 +140,55 @@ Use the following JSON, replacing `YOURBUCKET` with your bucket name:
 2. Attach the policy you created in the previous step directly to this user.
 3. Generate an access key for this user and note the **Access Key ID** and **Secret Access Key**.
 
+### Azure Blob Storage (alternative to S3)
+
+The scripts can read the backup archives from Azure Blob Storage instead of S3. Only the `.env` file changes; the scripts stay the same. The storage access is in [storage.sh](storage.sh).
+
+> **Status:** Azure is supported by `listControllersWithBackups.sh`, `restoreControllerfromS3.sh` and `restoreManyControllersFromS3.sh` (the script names are kept for compatibility).
+
+**1. Find the storage location of your backups.** The scripts must read from the same place the backup cluster operation writes to. In Operations Center, open the backup cluster operation and use **Export CasC item**: the backup step's store shows the storage account, container and folder. Each archive is stored as:
+
+```text
+https://<AZ_STORAGE_ACCOUNT>.blob.core.windows.net/<AZ_CONTAINER>/<AZ_FOLDER>/backup-<controller>-<BACKUP_JOB_NAME>-<n>.<hash>.tar.gz
+```
+
+**2. Get a credential with read + list permission** on the container: a SAS token (recommended, with an expiry date), or your own `az login` identity with the role **Storage Blob Data Reader**. The restore only needs to read; do not use the write credential of the backup job.
+
+**3. Set these variables in `.env`** (see the comments in [.env.template](.env.template)):
+
+| Variable | Value |
+| --- | --- |
+| `STORAGE_PROVIDER` | `azure` |
+| `AZ_STORAGE_ACCOUNT` | Storage account name, without `.blob.core.windows.net` |
+| `AZ_CONTAINER` | Container that holds the backups |
+| `AZ_FOLDER` | Folder (prefix) of one backup job inside the container, e.g. `region1`. Empty if the archives are at the container root. Only archives directly in this folder are listed. |
+| `AZ_SAS_TOKEN` | SAS token, with or without the leading `?`. Leave empty to use `az login`. Treat as a secret. |
+| `CBCI_URL`, `CJOC_TOKEN` | Operations Center URL and `<user>:<api-token>`, as for S3 |
+| `CJOC_API_PATH` | The folder in Operations Center whose controllers this backup job covers, e.g. `/cjoc/view/all/job/<folder>` |
+| `BACKUP_JOB_NAME` | Name of that folder's backup cluster operation (part of every archive name) |
+
+The S3 and AWS variables are ignored when `STORAGE_PROVIDER=azure`.
+
+**4. Run the inventory**, once per backup job/folder, with its own output file:
+
+```bash
+./listControllersWithBackups.sh controllers-backups-region1.json
+```
+
+Each controller should list its backups, newest first. Backups under `unmatchedBackups` usually mean that `BACKUP_JOB_NAME` or `CJOC_API_PATH` does not match the archives in `AZ_FOLDER`.
+
+**5. Restore.** The restore needs `AZ_SAS_TOKEN` (the rescue pod downloads with it). Before the controller is scaled down, `restoreControllerfromS3.sh` checks that the archive is reachable and stores the token in a Kubernetes Secret (`AZ_SAS_SECRET`, default `backup-restore-azure-sas`); the rescue pod reads it from there, so the token never appears in the pod spec or in the logs. The rescue pod streams the archive with `curl` into `tar`, so its image only needs `curl`, `tar` and `gzip` (`RESCUE_POD_IMAGE`, default `registry.access.redhat.com/ubi9/ubi:latest`). Use it as described in [restoreControllerfromS3.sh](#restorecontrollerfroms3sh), for example:
+
+```bash
+./restoreControllerfromS3.sh --controller <controller> --backups-file controllers-backups-region1.json --preserve-identity
+```
+
+**OpenShift:** set `KUBE_NAMESPACE` to the controller namespace and `RESCUE_POD_RUN_AS_USER=""` so the restricted SCC assigns the user ID (the fixed default 1000 is rejected there). If the cluster reaches Azure through a proxy, set `RESCUE_POD_HTTPS_PROXY` / `RESCUE_POD_NO_PROXY`, and for a TLS inspecting proxy `RESCUE_POD_CA_CONFIGMAP` / `RESCUE_POD_CA_KEY` (a ConfigMap with the CA bundle in the namespace).
+
+**Several regions or folders:** if each Operations Center folder has its own backup cluster operation and storage folder, change `AZ_FOLDER`, `CJOC_API_PATH` and `BACKUP_JOB_NAME` (and `AZ_STORAGE_ACCOUNT` if each region has its own account) for each run.
+
+**Network:** if the machine or cluster reaches Azure through a proxy that inspects TLS, set `HTTPS_PROXY` and point `REQUESTS_CA_BUNDLE` (used by the Azure CLI) to a CA bundle that includes the proxy's CA.
+
 ### 2. Local Environment
 
 #### a. Required Tools
@@ -145,7 +196,8 @@ Use the following JSON, replacing `YOURBUCKET` with your bucket name:
 Ensure you have the following command-line tools installed and configured:
 
 * `kubectl`: configured to connect to your Kubernetes cluster.
-* `aws-cli`: configured for access to your AWS account.
+* `aws-cli`: configured for access to your AWS account (S3 only).
+* `az` (Azure CLI): instead of `aws-cli` when the backups are in Azure Blob Storage.
 * `jq`: needed by `listControllersWithBackups.sh`, `restoreControllerfromS3.sh` (for `--controller`) and `restoreManyControllersFromS3.sh`.
 * `curl`: needed by `listControllersWithBackups.sh` to query CJOC.
 

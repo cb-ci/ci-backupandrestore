@@ -5,3 +5,4 @@
 /logs/*
 controllers-backups.json
 backups.json
+controllers-backups-*.json

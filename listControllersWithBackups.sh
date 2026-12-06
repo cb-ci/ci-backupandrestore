@@ -1,13 +1,14 @@
 #! /bin/bash
 
-# Lists the top-level controllers (managed masters) from CJOC, lists all *.tar.gz backups in
-# s3://$S3BUCKET/$S3BUCKET_FOLDER/ and maps the backups to the controllers.
+# Lists the top-level controllers (managed masters) from CJOC, lists all *.tar.gz backups in the backup
+# folder (S3: s3://$S3BUCKET/$S3BUCKET_FOLDER/, Azure: see storage.sh) and maps the backups to the controllers.
 # Only the level given by CJOC_API_PATH (default: CJOC root) is listed; controllers in folders below it are NOT included.
-# Controllers are read via the CJOC REST API, backups via "aws s3 ls".
+# Controllers are read via the CJOC REST API, backups via storage.sh ("aws s3 ls" or "az storage blob list").
 #
 # Usage: ./listControllersWithBackups.sh [output-file]   (default: controllers-backups.json)
 #
-# Env (.env): CJOC_TOKEN=<user>:<api-token>, CBCI_URL=https://<host>, S3BUCKET, S3BUCKET_FOLDER, AWS_*,
+# Env (.env): CJOC_TOKEN=<user>:<api-token>, CBCI_URL=https://<host>, STORAGE_PROVIDER (s3|azure),
+#             S3BUCKET, S3BUCKET_FOLDER, AWS_* (s3) or AZ_STORAGE_ACCOUNT, AZ_CONTAINER, AZ_FOLDER, AZ_SAS_TOKEN (azure),
 #             BACKUP_JOB_NAME (optional, default cluster-op-backup-controllers),
 #             CJOC_API_PATH (optional, default /cjoc; e.g. /cjoc/view/all/job/folder-dev1-controllers)
 #
@@ -34,6 +35,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 source .env
+source ./storage.sh
 #source .env-cjoc-level
 
 : "${CJOC_TOKEN:?Set CJOC_TOKEN to <user>:<api-token>}"
@@ -54,7 +56,8 @@ FOLDER_PREFIX=$(echo "${CJOC_API_PATH}" | grep -o '/job/[^/]*' | sed 's#^/job/##
 OUTPUT_FILE="${1:-controllers-backups.json}"
 MASTER_CLASS="com.cloudbees.opscenter.server.model.ManagedMaster"
 
-for tool in aws jq curl; do
+storage_require_tools
+for tool in jq curl; do
     if ! command -v "$tool" &> /dev/null; then
         echo "Error: $tool command not found. Please install it and ensure it's in your PATH." >&2
         exit 1
@@ -83,13 +86,12 @@ CONTROLLERS=$(echo "${RESPONSE}" | sed '$d' \
     | jq --arg cls "${MASTER_CLASS}" --arg prefix "${FOLDER_PREFIX}" \
         '[.jobs[]? | select(._class == $cls and ((.fullName // "") | startswith($prefix) and (ltrimstr($prefix) | contains("/") | not))) | del(.jobs)]')
 
-# --- 2. Backups from S3 ---
-# 'aws s3 ls' prints: <date> <time> <size> <key>. Keep only *.tar.gz entries.
-# grep exits 1 when nothing matches, so tolerate that.
-echo "Reading backups from s3://$S3BUCKET/$S3BUCKET_FOLDER/ ..." >&2
-listing=$(aws s3 ls "s3://$S3BUCKET/$S3BUCKET_FOLDER/" | grep -E '\.tar\.gz$' || true)
+# --- 2. Backups from the storage (S3 or Azure Blob, see storage.sh) ---
+# storage_list prints: <date> <time> <size> <archive name>, only *.tar.gz entries.
+echo "Reading backups from $(storage_location) ..." >&2
+listing=$(storage_list)
 
-# The date is the object's last-modified time as reported by S3.
+# The date is the archive's last-modified time as reported by the storage.
 BACKUPS=$(echo "$listing" | jq -R -s --arg job "${BACKUP_JOB_NAME}" '
     # Job name is used literally in the regex: escape regex metacharacters.
     ($job | gsub("(?<x>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.x)")) as $job
