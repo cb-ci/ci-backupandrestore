@@ -144,7 +144,7 @@ Use the following JSON, replacing `YOURBUCKET` with your bucket name:
 
 The scripts can read the backup archives from Azure Blob Storage instead of S3. Only the `.env` file changes; the scripts stay the same. The storage access is in [storage.sh](storage.sh).
 
-> **Status:** Azure is supported by `listControllersWithBackups.sh`. The restore scripts still use S3 (Azure support in progress).
+> **Status:** Azure is supported by `listControllersWithBackups.sh`, `restoreControllerfromS3.sh` and `restoreManyControllersFromS3.sh` (the script names are kept for compatibility).
 
 **1. Find the storage location of your backups.** The scripts must read from the same place the backup cluster operation writes to. In Operations Center, open the backup cluster operation and use **Export CasC item**: the backup step's store shows the storage account, container and folder. Each archive is stored as:
 
@@ -176,6 +176,14 @@ The S3 and AWS variables are ignored when `STORAGE_PROVIDER=azure`.
 ```
 
 Each controller should list its backups, newest first. Backups under `unmatchedBackups` usually mean that `BACKUP_JOB_NAME` or `CJOC_API_PATH` does not match the archives in `AZ_FOLDER`.
+
+**5. Restore.** The restore needs `AZ_SAS_TOKEN` (the rescue pod downloads with it). Before the controller is scaled down, `restoreControllerfromS3.sh` checks that the archive is reachable and stores the token in a Kubernetes Secret (`AZ_SAS_SECRET`, default `backup-restore-azure-sas`); the rescue pod reads it from there, so the token never appears in the pod spec or in the logs. The rescue pod streams the archive with `curl` into `tar`, so its image only needs `curl`, `tar` and `gzip` (`RESCUE_POD_IMAGE`, default `registry.access.redhat.com/ubi9/ubi:latest`). Use it as described in [restoreControllerfromS3.sh](#restorecontrollerfroms3sh), for example:
+
+```bash
+./restoreControllerfromS3.sh --controller <controller> --backups-file controllers-backups-region1.json --preserve-identity
+```
+
+**OpenShift:** set `KUBE_NAMESPACE` to the controller namespace and `RESCUE_POD_RUN_AS_USER=""` so the restricted SCC assigns the user ID (the fixed default 1000 is rejected there). If the cluster reaches Azure through a proxy, set `RESCUE_POD_HTTPS_PROXY` / `RESCUE_POD_NO_PROXY`, and for a TLS inspecting proxy `RESCUE_POD_CA_CONFIGMAP` / `RESCUE_POD_CA_KEY` (a ConfigMap with the CA bundle in the namespace).
 
 **Several regions or folders:** if each Operations Center folder has its own backup cluster operation and storage folder, change `AZ_FOLDER`, `CJOC_API_PATH` and `BACKUP_JOB_NAME` (and `AZ_STORAGE_ACCOUNT` if each region has its own account) for each run.
 

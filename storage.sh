@@ -6,10 +6,12 @@
 # Select the backend with STORAGE_PROVIDER in .env:
 #   s3    (default) uses S3BUCKET, S3BUCKET_FOLDER and the AWS_* variables
 #   azure           uses AZ_STORAGE_ACCOUNT, AZ_CONTAINER, AZ_FOLDER and AZ_SAS_TOKEN
-#                   (without AZ_SAS_TOKEN the az CLI uses '--auth-mode login', i.e. your 'az login' identity)
+#                   (without AZ_SAS_TOKEN the az CLI uses '--auth-mode login', i.e. your 'az login' identity;
+#                   the restore always needs AZ_SAS_TOKEN because the rescue pod downloads with it)
 #
 # Archive names are always handled relative to the backup folder, so the rest of the scripts
 # (file name parsing, controller mapping) works the same for both backends.
+# Compatible with bash 3.2 (macOS): no mapfile, no empty arrays.
 
 STORAGE_PROVIDER="${STORAGE_PROVIDER:-s3}"
 
@@ -21,13 +23,10 @@ _az_prefix() {
     if [ -n "$folder" ]; then printf '%s/' "$folder"; fi
 }
 
-# Authentication arguments for 'az storage blob ...' (printed one per line, read with mapfile).
-_az_auth_args() {
-    if [ -n "${AZ_SAS_TOKEN:-}" ]; then
-        printf '%s\n' --sas-token "${AZ_SAS_TOKEN#\?}"
-    else
-        printf '%s\n' --auth-mode login
-    fi
+# SAS token without a leading "?".
+_az_sas() {
+    local sas="${AZ_SAS_TOKEN:-}"
+    printf '%s' "${sas#\?}"
 }
 
 # Fails with a message if the CLI needed for the selected backend is missing or the config is incomplete.
@@ -55,7 +54,7 @@ storage_require_tools() {
     esac
 }
 
-# Human readable location of the backup folder, for log messages.
+# Location of the backup folder, ending with "/". Append an archive name to get the archive's location.
 storage_location() {
     case "$STORAGE_PROVIDER" in
         azure) echo "https://${AZ_STORAGE_ACCOUNT}.blob.core.windows.net/${AZ_CONTAINER}/$(_az_prefix)" ;;
@@ -71,7 +70,8 @@ storage_list() {
         azure)
             local prefix auth
             prefix="$(_az_prefix)"
-            mapfile -t auth < <(_az_auth_args)
+            auth=(--auth-mode login)
+            if [ -n "$(_az_sas)" ]; then auth=(--sas-token "$(_az_sas)"); fi
             az storage blob list \
                 --account-name "$AZ_STORAGE_ACCOUNT" \
                 --container-name "$AZ_CONTAINER" \
@@ -92,20 +92,25 @@ storage_list() {
     esac
 }
 
-# Returns 0 if the archive exists in the backup folder. Error output of the CLI goes to stderr.
+# Returns 0 if the archive exists in the backup folder. Error output goes to stderr.
+# Azure: with AZ_SAS_TOKEN a plain HTTPS HEAD request is used (curl, no az CLI needed),
+# otherwise 'az storage blob exists' with your 'az login' identity.
 storage_archive_exists() {
     local archive="$1"
     case "$STORAGE_PROVIDER" in
         azure)
-            local auth result
-            mapfile -t auth < <(_az_auth_args)
-            result=$(az storage blob exists \
-                --account-name "$AZ_STORAGE_ACCOUNT" \
-                --container-name "$AZ_CONTAINER" \
-                --name "$(_az_prefix)$archive" \
-                "${auth[@]}" \
-                --only-show-errors --query exists -o tsv) || return 1
-            [ "$result" = "true" ]
+            if [ -n "$(_az_sas)" ]; then
+                curl -fsSI -o /dev/null "$(storage_location)${archive}?$(_az_sas)"
+            else
+                local result
+                result=$(az storage blob exists \
+                    --account-name "$AZ_STORAGE_ACCOUNT" \
+                    --container-name "$AZ_CONTAINER" \
+                    --name "$(_az_prefix)$archive" \
+                    --auth-mode login \
+                    --only-show-errors --query exists -o tsv) || return 1
+                [ "$result" = "true" ]
+            fi
             ;;
         *)
             aws s3api head-object --bucket "$S3BUCKET" --key "$S3BUCKET_FOLDER/$archive" > /dev/null
